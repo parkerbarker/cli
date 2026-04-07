@@ -52,6 +52,12 @@ Flags for run only:
   --turns <n>       Max agentic turns before stopping (default: 10; raise for
                     complex multi-step tasks)
 
+Skill management:
+  skill list           List available skills (personal + project)
+  skill create <name>  Scaffold a new skill in .claude/skills/<name>/
+  skill run [flags] <name> [args...]
+                       Invoke a skill non-interactively
+
 All subcommands forward any unrecognised flags directly to claude.
 
 Examples:
@@ -112,6 +118,114 @@ _ai_noninteractive() {
   exec claude "${args[@]}" "$@"
 }
 
+# ── skill helpers ─────────────────────────────────────────────────────────────
+
+# Parse a single field from SKILL.md YAML frontmatter.
+_ai_skill_frontmatter() {
+  local file="$1" field="$2"
+  awk -v field="$field" '
+    /^---/ { block++; next }
+    block == 1 && $0 ~ "^" field ":" {
+      sub("^" field ":[[:space:]]*", "")
+      gsub(/^"|"$/, "")
+      print; exit
+    }
+    block == 2 { exit }
+  ' "$file"
+}
+
+_ai_skill_list() {
+  local -a sources=()
+  [[ -d "$HOME/.claude/skills" ]] && sources+=("personal:$HOME/.claude/skills")
+  local proj_skills="${PROJECT_ROOT:-$(pwd)}/.claude/skills"
+  [[ -d "$proj_skills" ]] && sources+=("project:$proj_skills")
+
+  if [[ ${#sources[@]} -eq 0 ]]; then
+    echo "No skill directories found."
+    echo "Create one with: pb ai skill create <name>"
+    return
+  fi
+
+  for entry in "${sources[@]}"; do
+    local scope="${entry%%:*}" dir="${entry#*:}"
+    printf "\n── %s (%s) ──\n" "$scope" "$dir"
+    local found=0
+    for skill_dir in "$dir"/*/; do
+      [[ -d "$skill_dir" ]] || continue
+      local skill_file="$skill_dir/SKILL.md"
+      [[ -f "$skill_file" ]] || continue
+      found=1
+      local name description
+      IFS=$'\n' read -r name description < <(awk '
+        /^---/ { block++; next }
+        block == 1 && /^name:/        { sub(/^name:[[:space:]]*/,"");        gsub(/^"|"$/,""); name=$0 }
+        block == 1 && /^description:/ { sub(/^description:[[:space:]]*/,""); gsub(/^"|"$/,""); desc=$0 }
+        block == 2 { exit }
+        END { print name; print desc }
+      ' "$skill_file")
+      [[ -z "$name" ]] && name="$(basename "${skill_dir%/}")"
+      printf "  %-20s %s\n" "$name" "${description:-(no description)}"
+    done
+    (( found )) || echo "  (none)"
+  done
+  echo
+}
+
+_ai_skill_create() {
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    echo "Usage: pb ai skill create <name>" >&2
+    exit 2
+  fi
+
+  local target="${PROJECT_ROOT:-$(pwd)}/.claude/skills/$name"
+  if [[ -d "$target" ]]; then
+    echo "pb ai: skill '$name' already exists at $target" >&2
+    exit 1
+  fi
+
+  mkdir -p "$target"
+  cat > "$target/SKILL.md" <<SKILLEOF
+---
+name: $name
+description: "Describe what this skill does and when to invoke it"
+allowed-tools: Read Grep Glob
+---
+
+## Instructions
+
+Add your skill instructions here. Use \$ARGUMENTS to reference user-supplied arguments.
+SKILLEOF
+  echo "Created: $target/SKILL.md"
+}
+
+_ai_skill_run() {
+  local -a flags=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json|--verbose) flags+=("$1"); shift ;;
+      --turns)
+        if [[ $# -lt 2 ]] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+          echo "pb ai: --turns requires a positive integer" >&2; exit 2
+        fi
+        flags+=("$1" "$2"); shift 2 ;;
+      *) break ;;
+    esac
+  done
+
+  local name="${1:-}"
+  if [[ -z "$name" ]]; then
+    echo "Usage: pb ai skill run [--json] [--turns <n>] [--verbose] <name> [args...]" >&2
+    exit 2
+  fi
+  shift
+
+  local prompt="/$name"
+  [[ $# -gt 0 ]] && prompt="$prompt $*"
+  _ai_noninteractive run "${flags[@]}" "$prompt"
+}
+
 # ── dispatch ──────────────────────────────────────────────────────────────────
 
 cmd="${1:-chat}"
@@ -156,6 +270,29 @@ case "$cmd" in
     else
       exec claude --continue "$@"
     fi
+    ;;
+
+  # ── skill management ─────────────────────────────────────────────────────
+
+  skill)
+    skill_cmd="${1:-}"
+    shift || true
+    case "$skill_cmd" in
+      list)   _ai_skill_list ;;
+      create) _ai_skill_create "$@" ;;
+      run)    _ai_skill_run "$@" ;;
+      ""|help)
+        echo "Usage: pb ai skill <list|create|run>"
+        echo "  list                List available skills (personal + project)"
+        echo "  create <name>       Scaffold a new skill in .claude/skills/<name>/"
+        echo "  run [flags] <name> [args...]"
+        echo "                      Invoke a skill non-interactively"
+        ;;
+      *)
+        echo "pb ai skill: unknown subcommand: $skill_cmd" >&2
+        echo "Run 'pb ai skill help' for usage." >&2
+        exit 2 ;;
+    esac
     ;;
 
   # ── non-interactive ───────────────────────────────────────────────────────
